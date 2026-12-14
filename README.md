@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # LogPulse AI — Automated Server Log Anomaly Detection & AI Assistant
 
 A full-stack AIOps observability & troubleshooting platform that tails server logs in real time, detects statistical error spikes via **Sliding-Window Z-Score**, persists incidents in **SQLite**, normalizes logs with **Regex**, and recommends root causes & remediation steps using **Sentence-Transformers (`all-MiniLM-L6-v2`) + ChromaDB Cosine Similarity**.
@@ -41,3 +42,6 @@ Open `http://127.0.0.1:5173` in your browser (or `http://127.0.0.1:8000` when se
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 ```
+=======
+# log-anomaly-assistant
+>>>>>>> bec4b6800575fd52dc250421119975ce18a41c7e
