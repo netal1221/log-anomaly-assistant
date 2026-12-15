@@ -62,13 +62,13 @@ The frontend uses **React 18, TypeScript, Vite, Tailwind CSS, and Lucide icons**
 
 ## Data & Deployment
 
-- **Production database:** Turso libSQL. The deployed health endpoint verifies the connection, persistence mode, and required tables.
+- **Production database:** Turso libSQL. The deployed health endpoint reports the connection, persistence mode, and required tables.
 - **Local development database:** SQLite.
 - **Production retrieval:** TF-IDF + cosine similarity (`tfidf-cosine-v1`).
 - **Optional local ML mode:** Sentence-Transformers + ChromaDB; these heavier packages are kept out of the default Vercel requirements.
 - **Hosting:** Vercel Services, with the Vite frontend and FastAPI backend routed through `vercel.json`.
 
-**Security note:** Browser CORS is restricted to the production frontend and configured development origins. The destructive demo-reset endpoint is disabled on the public Vercel deployment. CORS is not authentication; public mutation and ingestion endpoints should be protected with authentication and rate limiting before handling untrusted or production traffic.\n\nVercel serverless instances have limits: temporary files and in-memory detector state are not shared durable storage. Incidents, metric buckets, and incident chat messages are persisted in Turso; log files and custom JSON runbook files use the instance's temporary `/tmp` storage.
+**Security note:** Browser CORS is restricted to the production frontend and configured development origins. The destructive demo-reset endpoint is disabled on the public Vercel deployment. CORS is not authentication: the remaining write/ingestion endpoints are intended for a controlled portfolio demo and must be protected with authentication, authorization, and rate limiting before production or untrusted use.\n\nVercel serverless instances have limits: temporary files and in-memory detector state are not shared durable storage. Incidents, metric buckets, and incident chat messages are persisted in Turso; log files and custom JSON runbook files use the instance's temporary `/tmp` storage.
 
 ## Main API Routes
 
@@ -88,7 +88,7 @@ The frontend uses **React 18, TypeScript, Vite, Tailwind CSS, and Lucide icons**
 
 ## Run Locally
 
-Requires Python 3.11+ and Node.js.
+Requires Python 3.11+ and Node.js (LTS recommended).
 
 **Backend** (from the `backend` directory):
 
