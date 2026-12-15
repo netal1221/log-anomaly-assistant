@@ -24,8 +24,12 @@ if IS_VERCEL:
 LOG_FILE_PATH = DATA_DIR / "app.log"
 SQLITE_DB_PATH = DATA_DIR / "incidents.db"
 CHROMA_DIR = DATA_DIR / "chroma_db"
+RUNBOOKS_FILE_PATH = DATA_DIR / "runbooks.json"
 
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+ENABLE_HEAVY_ML = (
+    not IS_VERCEL and os.getenv("ENABLE_HEAVY_ML", "false").lower() == "true"
+)
 
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()

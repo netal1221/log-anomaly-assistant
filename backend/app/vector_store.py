@@ -1,43 +1,208 @@
-"""ChromaDB vector store backed by Sentence-Transformers cosine similarity search."""
+"""Runbook retrieval store using lightweight TF-IDF cosine similarity (with optional ML mode)."""
 
 from __future__ import annotations
 
-import hashlib
+import json
 import math
 import re
 import threading
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
-import chromadb
-from chromadb.config import Settings as ChromaSettings
-
-from .config import CHROMA_DIR, EMBEDDING_MODEL_NAME
+from .config import CHROMA_DIR, EMBEDDING_MODEL_NAME, ENABLE_HEAVY_ML, RUNBOOKS_FILE_PATH
 from .knowledge_seed import INITIAL_RUNBOOKS
 
 TOKEN_RE = re.compile(r"[a-z0-9_]+")
+CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "into", "when",
+    "after", "while", "your", "are", "was", "not", "can", "use", "via",
+    "num", "ip", "uuid", "ts", "hex", "path", "val",
+}
+
+
+def _tokenize(text: str) -> list[str]:
+    """Extract lowercase unigrams, CamelCase subwords, and bigrams without placeholder tokens."""
+    expanded = CAMEL_SPLIT_RE.sub(" ", text)
+    subwords = [w for w in TOKEN_RE.findall(expanded.lower()) if w not in STOPWORDS and len(w) > 1]
+    raw_words = [w for w in TOKEN_RE.findall(text.lower()) if w not in STOPWORDS and len(w) > 1]
+    bigrams = [f"{subwords[i]}_{subwords[i + 1]}" for i in range(len(subwords) - 1)]
+    return list(dict.fromkeys(raw_words)) + subwords + bigrams
+
+
+class _TfIdfRunbookEngine:
+    """Zero-dependency TF-IDF + Cosine Similarity runbook retriever."""
+
+    def __init__(self, store_path: Path = RUNBOOKS_FILE_PATH) -> None:
+        self.store_path = store_path
+        self._runbooks: dict[str, dict[str, Any]] = {}
+        self._idf: dict[str, float] = {}
+        self._doc_vectors: dict[str, dict[str, float]] = {}
+        self._load_or_seed()
+
+    def _load_or_seed(self) -> None:
+        if self.store_path.exists():
+            try:
+                loaded = json.loads(self.store_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list) and loaded:
+                    for rb in loaded:
+                        self._runbooks[rb["id"]] = rb
+                    self._rebuild_index()
+                    return
+            except Exception:
+                pass
+
+        for rb in INITIAL_RUNBOOKS:
+            self._runbooks[rb["id"]] = dict(rb)
+        self._persist()
+        self._rebuild_index()
+
+    def _persist(self) -> None:
+        self.store_path.parent.mkdir(parents=True, exist_ok=True)
+        self.store_path.write_text(
+            json.dumps(list(self._runbooks.values()), indent=2),
+            encoding="utf-8",
+        )
+
+    def _doc_text(self, rb: dict[str, Any]) -> str:
+        return (
+            f"{rb.get('title', '')} {rb.get('title', '')} "
+            f"{rb.get('category', '')} "
+            f"{rb.get('error_pattern', '')} {rb.get('error_pattern', '')} "
+            f"{rb.get('root_cause', '')}"
+        )
+
+    def _rebuild_index(self) -> None:
+        docs = {rb_id: _tokenize(self._doc_text(rb)) for rb_id, rb in self._runbooks.items()}
+        num_docs = len(docs)
+        if num_docs == 0:
+            self._idf = {}
+            self._doc_vectors = {}
+            return
+
+        df: Counter[str] = Counter()
+        for tokens in docs.values():
+            df.update(set(tokens))
+
+        self._idf = {
+            term: math.log((num_docs + 1) / (freq + 1)) + 1.0
+            for term, freq in df.items()
+        }
+
+        vectors: dict[str, dict[str, float]] = {}
+        for rb_id, tokens in docs.items():
+            vectors[rb_id] = self._vectorize(tokens)
+        self._doc_vectors = vectors
+
+    def _vectorize(self, tokens: list[str]) -> dict[str, float]:
+        if not tokens:
+            return {}
+        tf = Counter(tokens)
+        weighted = {
+            term: (1.0 + math.log(count)) * self._idf.get(term, 1.0)
+            for term, count in tf.items()
+            if term in self._idf
+        }
+        norm = math.sqrt(sum(v * v for v in weighted.values()))
+        if norm == 0.0:
+            return {}
+        return {term: val / norm for term, val in weighted.items()}
+
+    def upsert(self, rb: dict[str, Any]) -> dict[str, Any]:
+        normalized = {
+            "id": rb["id"],
+            "title": rb["title"],
+            "category": rb.get("category", "General"),
+            "severity_hint": rb.get("severity_hint", "HIGH"),
+            "error_pattern": rb["error_pattern"],
+            "root_cause": rb["root_cause"],
+            "fix_steps": list(rb.get("fix_steps") or []),
+            "prevention": rb.get("prevention", ""),
+        }
+        self._runbooks[normalized["id"]] = normalized
+        self._persist()
+        self._rebuild_index()
+        return dict(normalized)
+
+    def search(self, query_text: str, top_k: int = 3) -> list[dict[str, Any]]:
+        q_vec = self._vectorize(_tokenize(query_text))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for rb_id, rb in self._runbooks.items():
+            d_vec = self._doc_vectors.get(rb_id, {})
+            if q_vec and d_vec:
+                # Both vectors are L2-normalized, so dot product equals cosine similarity.
+                sim = sum(val * d_vec.get(term, 0.0) for term, val in q_vec.items())
+            else:
+                sim = 0.0
+            sim_clamped = round(max(0.0, min(1.0, sim)), 4)
+            item = dict(rb)
+            item["cosine_similarity"] = sim_clamped
+            scored.append((sim_clamped, item))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:top_k]]
+
+    def list_all(self) -> list[dict[str, Any]]:
+        return [dict(rb) for rb in self._runbooks.values()]
+
+    def count(self) -> int:
+        return len(self._runbooks)
 
 
 class VectorKnowledgeBase:
-    """ChromaDB + Sentence-Transformers semantic runbook retriever using Cosine Similarity."""
+    """Runbook knowledge base using lightweight TF-IDF cosine search by default.
 
-    def __init__(self) -> None:
+    Set ``ENABLE_HEAVY_ML=true`` locally (with ``requirements-ml.txt`` installed) to use
+    ChromaDB and Sentence-Transformers instead.
+    """
+
+    def __init__(
+        self,
+        *,
+        store_path: Path = RUNBOOKS_FILE_PATH,
+        enable_heavy_ml: bool | None = None,
+    ) -> None:
         self._lock = threading.RLock()
-        self._client = chromadb.PersistentClient(
-            path=str(CHROMA_DIR),
-            settings=ChromaSettings(anonymized_telemetry=False),
-        )
-        self._collection = self._client.get_or_create_collection(
-            name="server_runbooks",
-            metadata={"hnsw:space": "cosine"},
-        )
+        self._heavy_requested = ENABLE_HEAVY_ML if enable_heavy_ml is None else enable_heavy_ml
+        self._tfidf = _TfIdfRunbookEngine(store_path=store_path)
+
+        self._chroma_collection = None
         self._model = None
-        self._model_status = "initializing"
+        self._model_name = "tfidf-cosine-v1"
+        self._model_status = "ready"
         self._model_error: str | None = None
-        self._ensure_seeded()
+
+        if self._heavy_requested:
+            self._init_optional_chroma()
+
+    def _init_optional_chroma(self) -> None:
+        try:
+            import chromadb
+            from chromadb.config import Settings as ChromaSettings
+
+            client = chromadb.PersistentClient(
+                path=str(CHROMA_DIR),
+                settings=ChromaSettings(anonymized_telemetry=False),
+            )
+            self._chroma_collection = client.get_or_create_collection(
+                name="server_runbooks",
+                metadata={"hnsw:space": "cosine"},
+            )
+            self._model_name = EMBEDDING_MODEL_NAME
+            self._model_status = "initializing"
+            if self._chroma_collection.count() == 0:
+                for rb in self._tfidf.list_all():
+                    self.upsert_runbook(rb)
+        except Exception as exc:  # pragma: no cover - optional heavy ML fallback
+            self._chroma_collection = None
+            self._model_name = "tfidf-cosine-v1"
+            self._model_status = "ready"
+            self._model_error = f"Heavy ML disabled (falling back to TF-IDF): {exc}"
 
     def load_model(self) -> None:
-        """Load SentenceTransformer model off-lock so queries stay non-blocking."""
-        if self._model is not None:
+        """Optionally load SentenceTransformer weights when ENABLE_HEAVY_ML is enabled."""
+        if not self._heavy_requested or self._chroma_collection is None or self._model is not None:
             return
         try:
             from sentence_transformers import SentenceTransformer
@@ -51,36 +216,15 @@ class VectorKnowledgeBase:
                 self._model = loaded
                 self._model_status = "ready"
                 self._model_error = None
-                self._reindex_all()
-        except Exception as exc:  # pragma: no cover - offline fallback
+                self._reindex_chroma()
+        except Exception as exc:  # pragma: no cover - optional heavy ML fallback
             with self._lock:
-                self._model_status = "fallback_hash"
-                self._model_error = str(exc)
+                self._chroma_collection = None
+                self._model_name = "tfidf-cosine-v1"
+                self._model_status = "ready"
+                self._model_error = f"SentenceTransformer unavailable (using TF-IDF): {exc}"
 
-    def _fallback_embed(self, text: str, dim: int = 384) -> list[float]:
-        """Deterministic normalized token-hash vector if transformer weights are unavailable."""
-        vec = [0.0] * dim
-        tokens = TOKEN_RE.findall(text.lower())
-        if not tokens:
-            vec[0] = 1.0
-            return vec
-        for tok in tokens:
-            digest = hashlib.sha256(tok.encode("utf-8")).digest()
-            idx = int.from_bytes(digest[:2], "big") % dim
-            sign = 1.0 if (digest[2] % 2 == 0) else -1.0
-            vec[idx] += sign
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        return [v / norm for v in vec]
-
-    def embed(self, text: str) -> list[float]:
-        """Encode text into a normalized 384-d vector (uses fallback hash until model loads)."""
-        with self._lock:
-            if self._model is not None:
-                vec = self._model.encode(text, normalize_embeddings=True)
-                return vec.tolist()
-            return self._fallback_embed(text)
-
-    def _runbook_doc_text(self, rb: dict[str, Any]) -> str:
+    def _chroma_doc_text(self, rb: dict[str, Any]) -> str:
         return (
             f"{rb['title']} | {rb['category']} | "
             f"Pattern: {rb['error_pattern']} | Cause: {rb['root_cause']}"
@@ -109,83 +253,71 @@ class VectorKnowledgeBase:
             "prevention": meta.get("prevention", ""),
         }
 
-    def _ensure_seeded(self) -> None:
-        if self._collection.count() > 0:
+    def _reindex_chroma(self) -> None:
+        if self._chroma_collection is None or self._model is None:
             return
-        for rb in INITIAL_RUNBOOKS:
-            self.upsert_runbook(rb)
-
-    def _reindex_all(self) -> None:
-        existing = self._collection.get()
-        ids = existing.get("ids") or []
-        metas = existing.get("metadatas") or []
-        if not ids:
+        runbooks = self._tfidf.list_all()
+        if not runbooks:
             return
-        docs = []
-        embeddings = []
-        for rb_id, meta in zip(ids, metas):
-            rb = self._deserialize_metadata(rb_id, meta)
-            doc = self._runbook_doc_text(rb)
-            docs.append(doc)
-            embeddings.append(self.embed(doc))
-        self._collection.upsert(
-            ids=ids,
-            documents=docs,
-            embeddings=embeddings,
-            metadatas=metas,
-        )
+        ids = [rb["id"] for rb in runbooks]
+        docs = [self._chroma_doc_text(rb) for rb in runbooks]
+        embeddings = [self._model.encode(d, normalize_embeddings=True).tolist() for d in docs]
+        metas = [self._serialize_metadata(rb) for rb in runbooks]
+        self._chroma_collection.upsert(ids=ids, documents=docs, embeddings=embeddings, metadatas=metas)
 
     def upsert_runbook(self, rb: dict[str, Any]) -> dict[str, Any]:
-        """Embed and insert or update a remediation runbook in ChromaDB."""
-        doc = self._runbook_doc_text(rb)
-        emb = self.embed(doc)
-        meta = self._serialize_metadata(rb)
+        """Index or update a remediation runbook in the active knowledge base."""
         with self._lock:
-            self._collection.upsert(
-                ids=[rb["id"]],
-                documents=[doc],
-                embeddings=[emb],
-                metadatas=[meta],
-            )
-        return self._deserialize_metadata(rb["id"], meta)
+            saved = self._tfidf.upsert(rb)
+            if self._chroma_collection is not None and self._model is not None:
+                doc = self._chroma_doc_text(saved)
+                emb = self._model.encode(doc, normalize_embeddings=True).tolist()
+                self._chroma_collection.upsert(
+                    ids=[saved["id"]],
+                    documents=[doc],
+                    embeddings=[emb],
+                    metadatas=[self._serialize_metadata(saved)],
+                )
+            return saved
 
     def search_similar(self, query_text: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """Query ChromaDB via cosine distance and convert to cosine similarity (0..1)."""
-        count = self._collection.count()
-        if count == 0:
-            return []
-        emb = self.embed(query_text)
-        res = self._collection.query(
-            query_embeddings=[emb],
-            n_results=min(top_k, count),
-            include=["metadatas", "distances"],
-        )
-        ids = (res.get("ids") or [[]])[0]
-        metas = (res.get("metadatas") or [[]])[0]
-        distances = (res.get("distances") or [[]])[0]
+        """Return top-K runbooks ranked by Cosine Similarity (0.0 to 1.0)."""
+        with self._lock:
+            if self._chroma_collection is not None and self._model is not None:
+                count = self._chroma_collection.count()
+                if count == 0:
+                    return []
+                emb = self._model.encode(query_text, normalize_embeddings=True).tolist()
+                res = self._chroma_collection.query(
+                    query_embeddings=[emb],
+                    n_results=min(top_k, count),
+                    include=["metadatas", "distances"],
+                )
+                ids = (res.get("ids") or [[]])[0]
+                metas = (res.get("metadatas") or [[]])[0]
+                distances = (res.get("distances") or [[]])[0]
+                matches: list[dict[str, Any]] = []
+                for rb_id, meta, dist in zip(ids, metas, distances):
+                    sim = round(max(0.0, min(1.0, 1.0 - float(dist))), 4)
+                    item = self._deserialize_metadata(rb_id, meta)
+                    item["cosine_similarity"] = sim
+                    matches.append(item)
+                return matches
 
-        matches: list[dict[str, Any]] = []
-        for rb_id, meta, dist in zip(ids, metas, distances):
-            # ChromaDB cosine distance = 1 - cosine_similarity
-            similarity = round(max(0.0, min(1.0, 1.0 - float(dist))), 4)
-            item = self._deserialize_metadata(rb_id, meta)
-            item["cosine_similarity"] = similarity
-            matches.append(item)
-        return matches
+            return self._tfidf.search(query_text, top_k=top_k)
 
     def list_runbooks(self) -> list[dict[str, Any]]:
-        """Return all indexed runbooks from the ChromaDB collection."""
-        res = self._collection.get(include=["metadatas"])
-        ids = res.get("ids") or []
-        metas = res.get("metadatas") or []
-        return [self._deserialize_metadata(rb_id, meta) for rb_id, meta in zip(ids, metas)]
+        """Return all indexed runbooks."""
+        with self._lock:
+            return self._tfidf.list_all()
 
     def status(self) -> dict[str, Any]:
-        """Return embedding model readiness and vector collection metadata."""
-        return {
-            "embedding_model": EMBEDDING_MODEL_NAME,
-            "model_status": self._model_status,
-            "model_error": self._model_error,
-            "runbook_count": self._collection.count(),
-            "similarity_metric": "cosine",
-        }
+        """Return retriever engine readiness and runbook count."""
+        with self._lock:
+            return {
+                "embedding_model": self._model_name,
+                "model_status": self._model_status,
+                "model_error": self._model_error,
+                "runbook_count": self._tfidf.count(),
+                "similarity_metric": "cosine",
+            }

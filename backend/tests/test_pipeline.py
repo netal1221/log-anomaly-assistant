@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 from app.anomaly_detector import ZScoreAnomalyDetector
 from app.config import DetectorSettings
 from app.database import Database, normalize_turso_url
-from app.log_parser import parse_log_line
+from app.log_parser import normalize_message, parse_log_line
 from app.main import app, container
+from app.vector_store import VectorKnowledgeBase
 
 
 def test_regex_log_parser_and_normalization():
@@ -267,3 +268,54 @@ def test_turso_http_adapter_pipeline_and_crud():
     db.clear_demo_data()
     assert db.get_stats()["total_incidents"] == 0
     backing.close()
+
+
+def test_tfidf_lightweight_cosine_retrieval():
+    with tempfile.TemporaryDirectory() as tmp:
+        kb = VectorKnowledgeBase(
+            store_path=Path(tmp) / "runbooks.json",
+            enable_heavy_ml=False,
+        )
+        assert kb.status()["embedding_model"] == "tfidf-cosine-v1"
+        assert kb.status()["model_status"] == "ready"
+        assert kb.status()["runbook_count"] == 12
+
+        cases = [
+            (
+                "ConnectionPoolTimeout: Timed out waiting 5000ms for connection SQLSTATE 53300",
+                "rb-db-pool-exhaustion",
+            ),
+            (
+                "OutOfMemoryError: JavaScript heap out of memory killed process exit code 137",
+                "rb-oom-killed",
+            ),
+            (
+                "connect() failed while connecting to upstream HTTP 502 Bad Gateway",
+                "rb-nginx-502",
+            ),
+            (
+                "IOError: ENOSPC: no space left on device write failed disk usage 100%",
+                "rb-disk-full",
+            ),
+        ]
+        for query, expected_id in cases:
+            matches = kb.search_similar(normalize_message(query), top_k=3)
+            assert len(matches) == 3
+            assert matches[0]["id"] == expected_id
+            assert 0.0 < matches[0]["cosine_similarity"] <= 1.0
+
+        kb.upsert_runbook(
+            {
+                "id": "rb-custom-rabbitmq",
+                "title": "RabbitMQ Channel Exhaustion",
+                "category": "Messaging",
+                "severity_hint": "HIGH",
+                "error_pattern": "AMQPChannelError maximum channel count reached",
+                "root_cause": "Channels opened per request without closing.",
+                "fix_steps": ["Reuse pooled AMQP channels."],
+                "prevention": "Monitor open channel metrics.",
+            }
+        )
+        custom_matches = kb.search_similar("AMQPChannelError maximum channel count reached", top_k=1)
+        assert custom_matches[0]["id"] == "rb-custom-rabbitmq"
+        assert custom_matches[0]["cosine_similarity"] > 0.3
