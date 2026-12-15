@@ -116,7 +116,10 @@ def test_api_end_to_end_pipeline_and_assistant():
 
         health = client.get("/api/health")
         assert health.status_code == 200
-        assert health.json()["status"] == "ok"
+        health_json = health.json()
+        assert health_json["status"] == "ok"
+        assert health_json["database"]["connected"] is True
+        assert health_json["database"]["schema_initialized"] is True
 
         search = client.post(
             "/api/runbooks/search",
@@ -319,3 +322,157 @@ def test_tfidf_lightweight_cosine_retrieval():
         custom_matches = kb.search_similar("AMQPChannelError maximum channel count reached", top_k=1)
         assert custom_matches[0]["id"] == "rb-custom-rabbitmq"
         assert custom_matches[0]["cosine_similarity"] > 0.3
+
+
+def test_turso_error_logging_and_health_check(caplog):
+    import logging
+    import pytest
+
+    assert (
+        normalize_turso_url(' "libsql://logpulse-demo.turso.io/v2/pipeline" ')
+        == "https://logpulse-demo.turso.io"
+    )
+
+    with pytest.raises(ValueError, match="TURSO_AUTH_TOKEN"):
+        Database(turso_url="libsql://logpulse-demo.turso.io", turso_token="")
+
+    fail_flag = {"fail": False}
+    backing = sqlite3.connect(":memory:")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if fail_flag["fail"]:
+            return httpx.Response(401, text="Unauthorized token")
+        body = json.loads(request.content.decode("utf-8"))
+        results = []
+        for item in body["requests"]:
+            if item["type"] == "close":
+                results.append({"type": "ok", "response": {"type": "close"}})
+                continue
+            stmt = item["stmt"]
+            cur = backing.execute(stmt["sql"])
+            backing.commit()
+            cols = [{"name": d[0]} for d in (cur.description or [])]
+            rows = [[{"type": "text", "value": str(v)} for v in r] for r in cur.fetchall()]
+            results.append(
+                {
+                    "type": "ok",
+                    "response": {
+                        "type": "execute",
+                        "result": {"cols": cols, "rows": rows},
+                    },
+                }
+            )
+        return httpx.Response(200, json={"results": results})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    db = Database(
+        turso_url="libsql://logpulse-demo.turso.io",
+        turso_token="test-token",
+        turso_client=mock_client,
+    )
+
+    ok_status = db.status(check_connection=True)
+    assert ok_status["connected"] is True
+    assert ok_status["turso_configured"] is True
+    assert ok_status["schema_initialized"] is True
+    assert set(ok_status["tables"]) >= {"incidents", "metric_buckets", "incident_messages"}
+
+    fail_flag["fail"] = True
+    with caplog.at_level(logging.ERROR, logger="logpulse.database"):
+        with pytest.raises(RuntimeError, match="Turso HTTP 401"):
+            db.save_metric_bucket(
+                {
+                    "bucket_ts": "2026-12-15T15:00:00Z",
+                    "total_logs": 1,
+                    "error_logs": 1,
+                    "warn_logs": 0,
+                    "z_score": 0.5,
+                    "baseline_mean": 0.5,
+                    "is_anomaly": False,
+                }
+            )
+    assert any("Turso pipeline HTTP 401" in rec.message for rec in caplog.records)
+
+    bad_status = db.status(check_connection=True)
+    assert bad_status["connected"] is False
+    assert "401" in (bad_status["error"] or "")
+    backing.close()
+
+
+def test_health_status_vercel_and_persistence_rules(monkeypatch):
+    import app.main as main_mod
+
+    with TestClient(app) as client:
+        # 1. Local SQLite healthy -> "ok"
+        monkeypatch.setattr(main_mod, "IS_VERCEL", False)
+        local_ok = client.get("/api/health")
+        assert local_ok.status_code == 200
+        assert local_ok.json()["status"] == "ok"
+        assert local_ok.json()["database"]["backend"] == "sqlite_local"
+
+        # 2. Vercel using temporary SQLite -> "degraded" even when connected
+        monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+        monkeypatch.setattr(
+            container.db,
+            "status",
+            lambda check_connection=False: {
+                "backend": "sqlite_local",
+                "persistent": False,
+                "turso_configured": False,
+                "connected": True,
+                "schema_initialized": True,
+            },
+        )
+        vercel_sqlite = client.get("/api/health")
+        assert vercel_sqlite.status_code == 200
+        assert vercel_sqlite.json()["status"] == "degraded"
+
+        # 3. Vercel with Turso connected, schema ready, persistent -> "ok"
+        monkeypatch.setattr(
+            container.db,
+            "status",
+            lambda check_connection=False: {
+                "backend": "turso_libsql",
+                "persistent": True,
+                "turso_configured": True,
+                "connected": True,
+                "schema_initialized": True,
+            },
+        )
+        vercel_turso = client.get("/api/health")
+        assert vercel_turso.status_code == 200
+        assert vercel_turso.json()["status"] == "ok"
+
+        # 4. Schema not initialized or disconnected -> "degraded"
+        monkeypatch.setattr(
+            container.db,
+            "status",
+            lambda check_connection=False: {
+                "backend": "turso_libsql",
+                "persistent": True,
+                "turso_configured": True,
+                "connected": True,
+                "schema_initialized": False,
+            },
+        )
+        no_schema = client.get("/api/health")
+        assert no_schema.status_code == 200
+        assert no_schema.json()["status"] == "degraded"
+        assert no_schema.json()["stats"] is None
+
+        monkeypatch.setattr(
+            container.db,
+            "status",
+            lambda check_connection=False: {
+                "backend": "turso_libsql",
+                "persistent": True,
+                "turso_configured": True,
+                "connected": False,
+                "schema_initialized": False,
+                "error": "HTTP 401",
+            },
+        )
+        disconnected = client.get("/api/health")
+        assert disconnected.status_code == 200
+        assert disconnected.json()["status"] == "degraded"
+        assert disconnected.json()["stats"] is None

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from .anomaly_detector import ZScoreAnomalyDetector
 from .assistant import IncidentAssistant
-from .config import DetectorSettings
+from .config import IS_VERCEL, DetectorSettings
 from .database import Database
 from .log_parser import normalize_message
 from .log_stream import RealTimeLogEngine
@@ -83,6 +83,7 @@ container = AppContainer()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    container.db.ensure_schema()
     # Load SentenceTransformer weights in a daemon thread so startup/shutdown stay non-blocking
     threading.Thread(target=container.kb.load_model, daemon=True).start()
     container.engine.start()
@@ -109,12 +110,23 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    db_status = container.db.status(check_connection=True)
+    is_connected = bool(db_status.get("connected", False))
+    schema_ready = bool(db_status.get("schema_initialized", False))
+    is_persistent = bool(db_status.get("persistent", False))
+    vercel_valid = (not IS_VERCEL) or db_status.get("backend") == "turso_libsql"
+
+    overall = (
+        "ok"
+        if (is_connected and schema_ready and is_persistent and vercel_valid)
+        else "degraded"
+    )
     return {
-        "status": "ok",
-        "database": container.db.status(),
+        "status": overall,
+        "database": db_status,
         "knowledge_base": container.kb.status(),
         "simulator": container.engine.status(),
-        "stats": container.db.get_stats(),
+        "stats": container.db.get_stats() if (is_connected and schema_ready) else None,
     }
 
 

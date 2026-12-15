@@ -7,7 +7,9 @@ from pydantic import BaseModel, Field
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+IS_VERCEL = bool(
+    os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("VERCEL_URL")
+)
 
 # Vercel serverless bundles are read-only outside /tmp; local runs keep backend/data.
 DATA_DIR = (
@@ -31,8 +33,14 @@ ENABLE_HEAVY_ML = (
     not IS_VERCEL and os.getenv("ENABLE_HEAVY_ML", "false").lower() == "true"
 )
 
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+def get_turso_config() -> tuple[str, str]:
+    """Read live Turso credentials from environment, stripping stray whitespace/quotes."""
+    url = os.getenv("TURSO_DATABASE_URL", "").strip().strip("'\"")
+    token = os.getenv("TURSO_AUTH_TOKEN", "").strip().strip("'\"")
+    return url, token
+
+
+TURSO_DATABASE_URL, TURSO_AUTH_TOKEN = get_turso_config()
 
 
 class DetectorSettings(BaseModel):

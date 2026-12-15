@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -12,12 +13,16 @@ from typing import Any, Iterator, Protocol
 
 import httpx
 
-from .config import IS_VERCEL, SQLITE_DB_PATH, TURSO_AUTH_TOKEN, TURSO_DATABASE_URL
+from .config import IS_VERCEL, SQLITE_DB_PATH, get_turso_config
+
+logger = logging.getLogger("logpulse.database")
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
+
+REQUIRED_TABLES = ("incidents", "metric_buckets", "incident_messages")
 
 SCHEMA_STATEMENTS = [
     """
@@ -75,9 +80,12 @@ SCHEMA_STATEMENTS = [
 class _DBAdapter(Protocol):
     def execute_many(self, statements: list[str]) -> None: ...
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int | None: ...
+    def execute_and_fetch_one(
+        self, insert_sql: str, params: tuple[Any, ...], select_by_id_sql: str
+    ) -> dict[str, Any]: ...
     def fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None: ...
     def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]: ...
-    def status(self) -> dict[str, Any]: ...
+    def status(self, *, check_connection: bool = False) -> dict[str, Any]: ...
 
 
 class _LocalSQLiteAdapter:
@@ -109,6 +117,16 @@ class _LocalSQLiteAdapter:
             cursor = conn.execute(sql, params)
             return cursor.lastrowid
 
+    def execute_and_fetch_one(
+        self, insert_sql: str, params: tuple[Any, ...], select_by_id_sql: str
+    ) -> dict[str, Any]:
+        with self._conn() as conn:
+            cursor = conn.execute(insert_sql, params)
+            row = conn.execute(select_by_id_sql, (cursor.lastrowid,)).fetchone()
+            if row is None:
+                raise RuntimeError("SQLite insert did not return inserted row.")
+            return dict(row)
+
     def fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute(sql, params).fetchone()
@@ -119,12 +137,33 @@ class _LocalSQLiteAdapter:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
-    def status(self) -> dict[str, Any]:
-        return {
+    def status(self, *, check_connection: bool = False) -> dict[str, Any]:
+        info: dict[str, Any] = {
             "backend": "sqlite_local",
             "persistent": not IS_VERCEL,
+            "turso_configured": False,
             "path": str(self.db_path),
         }
+        if IS_VERCEL:
+            info["warning"] = (
+                "TURSO_DATABASE_URL is not set on Vercel; writes go to ephemeral /tmp SQLite."
+            )
+        if check_connection:
+            try:
+                rows = self.fetch_all(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+                tables = [r["name"] for r in rows]
+                info["connected"] = True
+                info["tables"] = tables
+                info["schema_initialized"] = all(t in tables for t in REQUIRED_TABLES)
+                info["error"] = None
+            except Exception as exc:
+                logger.exception("Local SQLite health check failed")
+                info["connected"] = False
+                info["schema_initialized"] = False
+                info["error"] = str(exc)
+        return info
 
 
 def _encode_turso_arg(value: Any) -> dict[str, Any]:
@@ -152,8 +191,10 @@ def _decode_turso_cell(cell: dict[str, Any]) -> Any:
 
 
 def normalize_turso_url(database_url: str) -> str:
-    """Convert libsql:// URLs into HTTPS base URLs for the Turso /v2/pipeline API."""
-    url = database_url.strip().rstrip("/")
+    """Convert libsql:// URLs into clean HTTPS base URLs for the Turso /v2/pipeline API."""
+    url = database_url.strip().strip("'\"").rstrip("/")
+    if url.endswith("/v2/pipeline"):
+        url = url[: -len("/v2/pipeline")]
     if url.startswith("libsql://"):
         url = "https://" + url[len("libsql://") :]
     return url
@@ -168,15 +209,49 @@ class _TursoHttpAdapter:
         auth_token: str,
         client: httpx.Client | None = None,
     ) -> None:
-        if not auth_token:
+        clean_token = auth_token.strip().strip("'\"")
+        if not clean_token:
             raise ValueError("TURSO_AUTH_TOKEN must be set when TURSO_DATABASE_URL is configured.")
         self.base_url = normalize_turso_url(database_url)
+        if not self.base_url.startswith("https://") and not self.base_url.startswith("http://"):
+            raise ValueError(
+                f"Invalid TURSO_DATABASE_URL '{self.base_url}': expected libsql:// or https:// URL."
+            )
         self.endpoint = f"{self.base_url}/v2/pipeline"
         self._headers = {
-            "Authorization": f"Bearer {auth_token}",
+            "Authorization": f"Bearer {clean_token}",
             "Content-Type": "application/json",
         }
-        self._client = client or httpx.Client(timeout=15.0)
+        self._lock = threading.RLock()
+        self._owns_client = client is None
+        self._client = client or self._build_client()
+
+    def _build_client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=15.0,
+            limits=httpx.Limits(max_keepalive_connections=5, keepalive_expiry=10.0),
+        )
+
+    def _post_pipeline(self, payload: dict[str, Any]) -> httpx.Response:
+        with self._lock:
+            try:
+                return self._client.post(self.endpoint, json=payload, headers=self._headers)
+            except httpx.TransportError as exc:
+                if not self._owns_client:
+                    logger.exception("Turso HTTP transport failure on %s: %s", self.endpoint, exc)
+                    raise RuntimeError(f"Turso transport error: {exc}") from exc
+                # Serverless instances may hold stale pooled sockets across freeze/thaw cycles.
+                logger.warning("Retrying Turso request with fresh HTTP client after %s", exc)
+                self._client.close()
+                self._client = self._build_client()
+                try:
+                    return self._client.post(self.endpoint, json=payload, headers=self._headers)
+                except httpx.HTTPError as retry_exc:
+                    logger.exception("Turso HTTP request failed after retry: %s", retry_exc)
+                    raise RuntimeError(f"Turso HTTP request failed: {retry_exc}") from retry_exc
+            except httpx.HTTPError as exc:
+                logger.exception("Turso HTTP request failed on %s: %s", self.endpoint, exc)
+                raise RuntimeError(f"Turso HTTP request failed: {exc}") from exc
 
     def _run_pipeline(self, statements: list[tuple[str, tuple[Any, ...]]]) -> list[dict[str, Any]]:
         requests_payload: list[dict[str, Any]] = []
@@ -187,20 +262,22 @@ class _TursoHttpAdapter:
             requests_payload.append({"type": "execute", "stmt": stmt})
         requests_payload.append({"type": "close"})
 
-        resp = self._client.post(
-            self.endpoint,
-            json={"requests": requests_payload},
-            headers=self._headers,
-        )
+        resp = self._post_pipeline({"requests": requests_payload})
         if resp.status_code != 200:
+            logger.error("Turso pipeline HTTP %s from %s: %s", resp.status_code, self.endpoint, resp.text)
             raise RuntimeError(f"Turso HTTP {resp.status_code}: {resp.text}")
 
         data = resp.json()
         results = data.get("results") or []
+        if len(results) < len(statements):
+            logger.error("Turso returned %s results for %s statements", len(results), len(statements))
+            raise RuntimeError("Incomplete Turso pipeline response.")
+
         exec_results: list[dict[str, Any]] = []
         for item in results[: len(statements)]:
             if item.get("type") == "error":
                 msg = (item.get("error") or {}).get("message", "Unknown Turso SQL error")
+                logger.error("Turso SQL error: %s", msg)
                 raise RuntimeError(f"Turso SQL error: {msg}")
             exec_results.append((item.get("response") or {}).get("result") or {})
         return exec_results
@@ -221,6 +298,18 @@ class _TursoHttpAdapter:
         last_id = result.get("last_insert_rowid")
         return int(last_id) if last_id is not None else None
 
+    def execute_and_fetch_one(
+        self, insert_sql: str, params: tuple[Any, ...], select_by_id_sql: str
+    ) -> dict[str, Any]:
+        # Run INSERT and SELECT last_insert_rowid() in one pipeline round-trip.
+        select_sql = select_by_id_sql.replace("WHERE id = ?", "WHERE id = last_insert_rowid()")
+        results = self._run_pipeline([(insert_sql, params), (select_sql, ())])
+        rows = self._parse_rows(results[1])
+        if not rows:
+            logger.error("Turso insert succeeded but SELECT last_insert_rowid() returned 0 rows.")
+            raise RuntimeError("Turso insert did not return inserted row.")
+        return rows[0]
+
     def fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         rows = self.fetch_all(sql, params)
         return rows[0] if rows else None
@@ -229,12 +318,29 @@ class _TursoHttpAdapter:
         result = self._run_pipeline([(sql, params)])[0]
         return self._parse_rows(result)
 
-    def status(self) -> dict[str, Any]:
-        return {
+    def status(self, *, check_connection: bool = False) -> dict[str, Any]:
+        info: dict[str, Any] = {
             "backend": "turso_libsql",
             "persistent": True,
+            "turso_configured": True,
             "url": self.base_url,
         }
+        if check_connection:
+            try:
+                rows = self.fetch_all(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+                tables = [r["name"] for r in rows]
+                info["connected"] = True
+                info["tables"] = tables
+                info["schema_initialized"] = all(t in tables for t in REQUIRED_TABLES)
+                info["error"] = None
+            except Exception as exc:
+                logger.exception("Turso health check failed")
+                info["connected"] = False
+                info["schema_initialized"] = False
+                info["error"] = str(exc)
+        return info
 
 
 class Database:
@@ -248,8 +354,9 @@ class Database:
         turso_token: str | None = None,
         turso_client: httpx.Client | None = None,
     ) -> None:
-        resolved_url = TURSO_DATABASE_URL if turso_url is None else turso_url.strip()
-        resolved_token = TURSO_AUTH_TOKEN if turso_token is None else turso_token.strip()
+        env_url, env_token = get_turso_config()
+        resolved_url = env_url if turso_url is None else turso_url.strip().strip("'\"")
+        resolved_token = env_token if turso_token is None else turso_token.strip().strip("'\"")
 
         if resolved_url:
             self._adapter: _DBAdapter = _TursoHttpAdapter(
@@ -257,19 +364,41 @@ class Database:
                 auth_token=resolved_token,
                 client=turso_client,
             )
+            logger.info("Initialized Turso libSQL adapter (%s)", self._adapter.status()["url"])
         else:
+            if IS_VERCEL:
+                logger.error(
+                    "VERCEL runtime detected without TURSO_DATABASE_URL; "
+                    "falling back to ephemeral /tmp SQLite (%s).",
+                    db_path,
+                )
+            else:
+                logger.info("Initialized local SQLite adapter (%s)", db_path)
             self._adapter = _LocalSQLiteAdapter(db_path=db_path)
 
         self.db_path = db_path
+        self._schema_ready = False
         self.init_schema()
 
-    def status(self) -> dict[str, Any]:
-        """Return active storage backend metadata and persistence status."""
-        return self._adapter.status()
+    def status(self, *, check_connection: bool = False) -> dict[str, Any]:
+        """Return active storage backend metadata and optional live connectivity check."""
+        info = self._adapter.status(check_connection=check_connection)
+        info.setdefault("schema_initialized", self._schema_ready)
+        return info
 
     def init_schema(self) -> None:
         """Create required tables and indexes if they do not exist."""
-        self._adapter.execute_many(SCHEMA_STATEMENTS)
+        try:
+            self._adapter.execute_many(SCHEMA_STATEMENTS)
+            self._schema_ready = True
+        except Exception:
+            self._schema_ready = False
+            logger.exception("Database schema initialization failed on backend=%s", self._adapter.status()["backend"])
+            raise
+
+    def ensure_schema(self) -> None:
+        """Verify schema exists during startup lifespan."""
+        self.init_schema()
 
     def _row_to_incident(self, row: dict[str, Any]) -> dict[str, Any]:
         item = dict(row)
@@ -328,7 +457,7 @@ class Database:
                 )
                 return self._row_to_incident(refreshed or existing), False
 
-        row_id = self._adapter.execute(
+        created = self._adapter.execute_and_fetch_one(
             """
             INSERT INTO incidents (
                 created_at, updated_at, service, severity, level,
@@ -354,12 +483,8 @@ class Database:
                 json.dumps(suggested_fixes),
                 json.dumps(entities),
             ),
-        )
-        created = self._adapter.fetch_one(
             "SELECT * FROM incidents WHERE id = ?",
-            (row_id,),
         )
-        assert created is not None
         return self._row_to_incident(created), True
 
     def list_incidents(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -448,19 +573,14 @@ class Database:
     def add_chat_message(self, incident_id: int, role: str, content: str) -> dict[str, Any]:
         """Append a user or assistant message to an incident's chat transcript."""
         now = _utc_now()
-        row_id = self._adapter.execute(
+        return self._adapter.execute_and_fetch_one(
             """
             INSERT INTO incident_messages (incident_id, role, content, created_at)
             VALUES (?, ?, ?, ?)
             """,
             (incident_id, role, content, now),
-        )
-        row = self._adapter.fetch_one(
             "SELECT * FROM incident_messages WHERE id = ?",
-            (row_id,),
         )
-        assert row is not None
-        return row
 
     def get_chat_messages(self, incident_id: int) -> list[dict[str, Any]]:
         """Retrieve ordered chat messages for a given incident."""
