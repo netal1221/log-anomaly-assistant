@@ -63,4 +63,3 @@ Antigravity was used for limited assistance during development, mainly for selec
 ## Live Links
 
 - **Application:** https://logpulse-ai-one.vercel.app
-- **Health Check:** https://logpulse-ai-one.vercel.app/api/health
