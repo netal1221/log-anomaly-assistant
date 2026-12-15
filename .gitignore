@@ -1,31 +1,25 @@
-.env
-.env.*
-!.env.example
+# Python
 .venv/
 backend/.venv/
 venv/
 __pycache__/
-*.pyc
-node_modules/
+*.py[cod]
+.pytest_cache/
 
-# Runtime data
+# Runtime data & vector DB
 backend/data/
 
-# Frontend build files
+# Node / Frontend
+frontend/node_modules/
 frontend/dist/
 frontend/tsconfig.tsbuildinfo
+.vite/
 
-# Python cache
-__pycache__/
-*.pyc
-
-# Dependencies
-.venv/
-backend/.venv/
-venv/
-node_modules/
-
-# Secrets
+# Environment & IDE
 .env
 .env.*
 !.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

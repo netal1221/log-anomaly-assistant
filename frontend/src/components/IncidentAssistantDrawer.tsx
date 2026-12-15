@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { ChatMessage, Incident } from "../types";
+import { formatSimilarityPct } from "../utils";
 
 interface IncidentAssistantDrawerProps {
   incident: Incident | null;
@@ -37,12 +38,14 @@ export function IncidentAssistantDrawer({
   const [runbookTitle, setRunbookTitle] = useState("");
   const [copiedIdx, setCopiedIdx] = useState<string | null>(null);
   const [savingStatus, setSavingStatus] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!incident) return;
     setNotes(incident.resolution_notes || "");
     setRunbookTitle(`Resolved: ${incident.service} Anomaly`);
     setSaveAsRunbook(false);
+    setErrorMsg(null);
     api
       .getChatMessages(incident.id)
       .then(setMessages)
@@ -61,10 +64,13 @@ export function IncidentAssistantDrawer({
     const q = (qText ?? question).trim();
     if (!q || sending) return;
     setSending(true);
+    setErrorMsg(null);
     if (!qText) setQuestion("");
     try {
       const res = await api.sendChatMessage(incident.id, q);
       setMessages((prev) => [...prev, res.user_message, res.assistant_message]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to reach AI Assistant.");
     } finally {
       setSending(false);
     }
@@ -75,6 +81,7 @@ export function IncidentAssistantDrawer({
     helpful?: number
   ) => {
     setSavingStatus(true);
+    setErrorMsg(null);
     try {
       const updated = await api.updateIncident(incident.id, {
         status: newStatus,
@@ -84,6 +91,8 @@ export function IncidentAssistantDrawer({
         runbook_title: runbookTitle,
       });
       onIncidentUpdated(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to update incident status.");
     } finally {
       setSavingStatus(false);
     }
@@ -124,6 +133,11 @@ export function IncidentAssistantDrawer({
 
         {/* Scrollable Content */}
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
+          {errorMsg && (
+            <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2 text-xs text-rose-200">
+              {errorMsg}
+            </div>
+          )}
           {/* Regex & Raw Log */}
           <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/60 p-3.5">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -170,7 +184,7 @@ export function IncidentAssistantDrawer({
               </div>
             ) : (
               incident.suggested_fixes.map((rb, idx) => {
-                const simPct = Math.round((rb.cosine_similarity || 0) * 100);
+                const simPct = formatSimilarityPct(rb.cosine_similarity);
                 return (
                   <div
                     key={rb.id}

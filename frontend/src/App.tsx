@@ -47,6 +47,11 @@ const DEFAULT_SIM: SimulatorStatus = {
   connected_ws_clients: 0,
 };
 
+function getWebSocketUrl(): string {
+  const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+  return `${protocol}://${window.location.host}/ws/stream`;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("monitor");
   const [wsConnected, setWsConnected] = useState(false);
@@ -94,12 +99,11 @@ export function App() {
 
     const connect = () => {
       if (unmounted) return;
-      const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-      const wsUrl = `${protocol}://${window.location.host}/ws/stream`;
-      ws = new WebSocket(wsUrl);
+      ws = new WebSocket(getWebSocketUrl());
 
       ws.onopen = () => {
         setWsConnected(true);
+        refreshDashboard();
       };
 
       ws.onmessage = (evt) => {
@@ -160,8 +164,14 @@ export function App() {
     };
 
     connect();
+    const fallbackTimer = window.setInterval(() => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        refreshDashboard();
+      }
+    }, 6000);
     return () => {
       unmounted = true;
+      window.clearInterval(fallbackTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
@@ -188,6 +198,9 @@ export function App() {
 
   const handleBurst = async (scenario: string) => {
     await api.triggerBurst(scenario, 12);
+    if (!wsConnected) {
+      await refreshDashboard();
+    }
     showToast(`Injected 12-log ${scenario} burst into real-time tailer`);
   };
 
@@ -271,6 +284,9 @@ export function App() {
         onClose={() => setIngestOpen(false)}
         onIngest={async (lines) => {
           const res = await api.ingestLogs(lines);
+          if (!wsConnected) {
+            await refreshDashboard();
+          }
           showToast(`Processed ${res.processed} custom log lines`);
         }}
       />

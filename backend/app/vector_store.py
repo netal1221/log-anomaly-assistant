@@ -1,3 +1,5 @@
+"""ChromaDB vector store backed by Sentence-Transformers cosine similarity search."""
+
 from __future__ import annotations
 
 import hashlib
@@ -71,6 +73,7 @@ class VectorKnowledgeBase:
         return [v / norm for v in vec]
 
     def embed(self, text: str) -> list[float]:
+        """Encode text into a normalized 384-d vector (uses fallback hash until model loads)."""
         with self._lock:
             if self._model is not None:
                 vec = self._model.encode(text, normalize_embeddings=True)
@@ -133,6 +136,7 @@ class VectorKnowledgeBase:
         )
 
     def upsert_runbook(self, rb: dict[str, Any]) -> dict[str, Any]:
+        """Embed and insert or update a remediation runbook in ChromaDB."""
         doc = self._runbook_doc_text(rb)
         emb = self.embed(doc)
         meta = self._serialize_metadata(rb)
@@ -170,12 +174,14 @@ class VectorKnowledgeBase:
         return matches
 
     def list_runbooks(self) -> list[dict[str, Any]]:
+        """Return all indexed runbooks from the ChromaDB collection."""
         res = self._collection.get(include=["metadatas"])
         ids = res.get("ids") or []
         metas = res.get("metadatas") or []
         return [self._deserialize_metadata(rb_id, meta) for rb_id, meta in zip(ids, metas)]
 
     def status(self) -> dict[str, Any]:
+        """Return embedding model readiness and vector collection metadata."""
         return {
             "embedding_model": EMBEDDING_MODEL_NAME,
             "model_status": self._model_status,

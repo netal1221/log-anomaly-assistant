@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { BookOpen, Plus, Search, Sparkles } from "lucide-react";
 import { api } from "../api";
 import type { RunbookMatch } from "../types";
+import { formatSimilarityPct } from "../utils";
 
 interface KnowledgeBaseTabProps {
   onRunbookAdded: () => void;
@@ -23,9 +24,13 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
   const [rootCause, setRootCause] = useState("");
   const [fixStepsText, setFixStepsText] = useState("");
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadRunbooks = () => {
-    api.listRunbooks().then(setRunbooks).catch(() => {});
+    api
+      .listRunbooks()
+      .then(setRunbooks)
+      .catch(() => setErrorMsg("Failed to load indexed runbooks."));
   };
 
   useEffect(() => {
@@ -36,10 +41,13 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
     e.preventDefault();
     if (!query.trim()) return;
     setSearching(true);
+    setErrorMsg(null);
     try {
       const res = await api.searchRunbooks(query, 5);
       setNormalizedQuery(res.normalized_query);
       setSearchResults(res.matches);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Semantic search failed.");
     } finally {
       setSearching(false);
     }
@@ -49,6 +57,7 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
     e.preventDefault();
     if (!title.trim() || !pattern.trim() || !rootCause.trim() || !fixStepsText.trim()) return;
     setSaving(true);
+    setErrorMsg(null);
     try {
       await api.createRunbook({
         title: title.trim(),
@@ -68,6 +77,8 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
       setFixStepsText("");
       loadRunbooks();
       onRunbookAdded();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save runbook.");
     } finally {
       setSaving(false);
     }
@@ -75,6 +86,11 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
 
   return (
     <div className="space-y-6">
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
+          {errorMsg}
+        </div>
+      )}
       {/* Semantic Cosine Similarity Lab */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
         <div className="flex items-center gap-2">
@@ -116,7 +132,7 @@ export function KnowledgeBaseTab({ onRunbookAdded }: KnowledgeBaseTabProps) {
         {searchResults.length > 0 && (
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {searchResults.map((m) => {
-              const pct = Math.round((m.cosine_similarity || 0) * 100);
+              const pct = formatSimilarityPct(m.cosine_similarity);
               return (
                 <div
                   key={m.id}

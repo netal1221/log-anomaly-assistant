@@ -1,3 +1,5 @@
+"""FastAPI application entrypoint, REST API endpoints, and WebSocket stream handler."""
+
 from __future__ import annotations
 
 import re
@@ -62,6 +64,11 @@ class SemanticSearchRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=12)
 
 
+def _slugify(text: str, max_len: int = 40) -> str:
+    """Create a URL- and ID-safe lowercase slug."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:max_len]
+
+
 class AppContainer:
     def __init__(self) -> None:
         self.db = Database()
@@ -104,6 +111,7 @@ app.add_middleware(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "database": container.db.status(),
         "knowledge_base": container.kb.status(),
         "simulator": container.engine.status(),
         "stats": container.db.get_stats(),
@@ -148,7 +156,7 @@ def update_incident(incident_id: int, req: IncidentUpdateRequest) -> dict[str, A
         raise HTTPException(status_code=404, detail="Incident not found")
 
     if req.save_as_runbook and req.resolution_notes:
-        slug = re.sub(r"[^a-z0-9]+", "-", (req.runbook_title or updated["service"]).lower()).strip("-")
+        slug = _slugify(req.runbook_title or updated["service"])
         rb_id = f"rb-custom-{slug}-{incident_id}"
         steps = [s.strip() for s in req.resolution_notes.splitlines() if s.strip()] or [req.resolution_notes]
         container.kb.upsert_runbook(
@@ -215,11 +223,11 @@ def configure_simulator(req: SimulatorConfigRequest) -> dict[str, Any]:
 
 
 @app.post("/api/simulator/burst")
-def trigger_burst(req: BurstRequest) -> dict[str, Any]:
+async def trigger_burst(req: BurstRequest) -> dict[str, Any]:
     if req.scenario not in container.engine.status()["available_scenarios"]:
         raise HTTPException(status_code=400, detail=f"Unknown scenario: {req.scenario}")
-    container.engine.trigger_burst(req.scenario, req.count)
-    return {"triggered": req.scenario, "count": req.count}
+    processed = await container.engine.trigger_burst(req.scenario, req.count)
+    return {"triggered": req.scenario, "count": req.count, "processed": processed}
 
 
 @app.get("/api/settings")
@@ -240,7 +248,8 @@ def list_runbooks() -> list[dict[str, Any]]:
 
 @app.post("/api/runbooks")
 def create_runbook(req: RunbookCreateRequest) -> dict[str, Any]:
-    slug = re.sub(r"[^a-z0-9]+", "-", req.title.lower()).strip("-")[:40]
+    """Normalize an error pattern and index a new runbook in ChromaDB."""
+    slug = _slugify(req.title)
     rb_id = f"rb-custom-{slug}"
     normalized_pattern = normalize_message(req.error_pattern)
     return container.kb.upsert_runbook(

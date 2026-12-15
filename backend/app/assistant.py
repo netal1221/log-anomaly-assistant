@@ -1,3 +1,5 @@
+"""Troubleshooting assistant combining ChromaDB RAG matches, Regex entities, and optional LLM."""
+
 from __future__ import annotations
 
 import json
@@ -150,6 +152,7 @@ class IncidentAssistant:
             return None
 
     def answer(self, incident: dict[str, Any], question: str) -> dict[str, Any]:
+        """Generate a root-cause and remediation answer for an incident question."""
         query = f"{incident['service']} {incident['normalized_template']} {question}"
         matches = self.kb.search_similar(query, top_k=3)
         llm_reply = self._try_optional_llm(incident, question, matches)

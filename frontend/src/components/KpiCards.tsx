@@ -1,5 +1,6 @@
 import { AlertTriangle, Flame, Gauge, Sparkles } from "lucide-react";
 import type { DashboardStats, DetectorSettings, MetricBucket } from "../types";
+import { formatSimilarityPct } from "../utils";
 
 interface KpiCardsProps {
   latestMetric: MetricBucket | null;
@@ -14,7 +15,7 @@ export function KpiCards({ latestMetric, settings, stats }: KpiCardsProps) {
   const errorPct = total > 0 ? Math.round((errors / total) * 100) : 0;
   const isSpiking = zScore >= settings.z_threshold && errors >= settings.min_errors_for_alert;
 
-  const avgSimPct = Math.round((stats.avg_similarity || 0) * 100);
+  const avgSimPct = formatSimilarityPct(stats.avg_similarity);
 
   return (
     <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertOctagon, CheckCircle2, ChevronRight, Clock, Sparkles } from "lucide-react";
 import type { Incident } from "../types";
+import { formatSimilarityPct } from "../utils";
 
 interface IncidentQueueProps {
   incidents: Incident[];
@@ -65,7 +66,7 @@ export function IncidentQueue({ incidents, selectedId, onSelect }: IncidentQueue
         ) : (
           visible.map((inc) => {
             const topMatch = inc.suggested_fixes?.[0];
-            const simPct = Math.round((inc.top_similarity || 0) * 100);
+            const simPct = formatSimilarityPct(inc.top_similarity);
             const isSelected = selectedId === inc.id;
             return (
               <button

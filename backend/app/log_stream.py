@@ -1,3 +1,5 @@
+"""Real-time log file tailer, traffic/chaos simulator, and WebSocket event broadcaster."""
+
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .anomaly_detector import ZScoreAnomalyDetector
-from .config import LOG_FILE_PATH, DetectorSettings
+from .config import IS_VERCEL, LOG_FILE_PATH, DetectorSettings
 from .database import Database
 from .log_parser import parse_log_line
 from .vector_store import VectorKnowledgeBase
@@ -53,14 +55,17 @@ class RealTimeLogEngine:
         self._stop_event = asyncio.Event()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        """Register a WebSocket client queue for live log, metric, and incident events."""
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
         self.clients.add(q)
         return q
 
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        """Remove a disconnected WebSocket client queue."""
         self.clients.discard(q)
 
     async def broadcast(self, event_type: str, payload: Any) -> None:
+        """Push an event to all active WebSocket queues, dropping stale full queues."""
         if not self.clients:
             return
         message = {"type": event_type, "payload": payload}
@@ -127,6 +132,7 @@ class RealTimeLogEngine:
         )
 
     async def process_raw_line(self, raw_line: str) -> dict[str, Any] | None:
+        """Parse one log line, update Z-Score buckets, persist any anomaly, and broadcast."""
         parsed = parse_log_line(raw_line)
         if not parsed:
             return None
@@ -203,6 +209,7 @@ class RealTimeLogEngine:
                 await asyncio.sleep(0.3)
 
     def start(self) -> None:
+        """Start background file-tailer and simulator asyncio tasks."""
         if self._tasks:
             return
         self._stop_event.clear()
@@ -212,6 +219,7 @@ class RealTimeLogEngine:
         ]
 
     async def stop(self) -> None:
+        """Cancel background tasks cleanly during application shutdown."""
         self._stop_event.set()
         for task in self._tasks:
             task.cancel()
@@ -219,18 +227,27 @@ class RealTimeLogEngine:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
-    def trigger_burst(self, scenario: str, count: int = 12) -> None:
-        """Append an immediate burst of logs for a scenario into app.log."""
+    async def trigger_burst(self, scenario: str, count: int = 12) -> int:
+        """Append a burst of logs for a scenario; process inline on Vercel serverless."""
         prev = self.scenario
         self.scenario = scenario
         try:
             lines = [self._build_simulated_line() for _ in range(max(1, min(count, 50)))]
+            if IS_VERCEL:
+                processed = 0
+                for line in lines:
+                    if await self.process_raw_line(line):
+                        processed += 1
+                return processed
+
             with self.log_path.open("a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
+            return len(lines)
         finally:
             self.scenario = prev
 
     def status(self) -> dict[str, Any]:
+        """Return current simulator settings, log file path, and active WebSocket client count."""
         return {
             "simulator_running": self.simulator_running,
             "scenario": self.scenario,

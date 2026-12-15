@@ -1,12 +1,15 @@
 from pathlib import Path
+import json
+import sqlite3
 import tempfile
 import time
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.anomaly_detector import ZScoreAnomalyDetector
 from app.config import DetectorSettings
-from app.database import Database
+from app.database import Database, normalize_turso_url
 from app.log_parser import parse_log_line
 from app.main import app, container
 
@@ -155,3 +158,112 @@ def test_api_end_to_end_pipeline_and_assistant():
         assert resolved.status_code == 200
         assert resolved.json()["status"] == "RESOLVED"
         client.post("/api/demo/reset")
+
+
+def test_turso_http_adapter_pipeline_and_crud():
+    assert normalize_turso_url("libsql://logpulse-demo.turso.io/") == "https://logpulse-demo.turso.io"
+
+    backing = sqlite3.connect(":memory:")
+
+    def _decode_arg(arg):
+        t = arg["type"]
+        if t == "null":
+            return None
+        if t == "integer":
+            return int(arg["value"])
+        if t == "float":
+            return float(arg["value"])
+        return arg["value"]
+
+    def _encode_cell(val):
+        if val is None:
+            return {"type": "null", "value": None}
+        if isinstance(val, int):
+            return {"type": "integer", "value": str(val)}
+        if isinstance(val, float):
+            return {"type": "float", "value": val}
+        return {"type": "text", "value": str(val)}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v2/pipeline"
+        assert request.headers.get("Authorization") == "Bearer test-token"
+        body = json.loads(request.content.decode("utf-8"))
+        results = []
+        for item in body["requests"]:
+            if item["type"] == "close":
+                results.append({"type": "ok", "response": {"type": "close"}})
+                continue
+            stmt = item["stmt"]
+            params = tuple(_decode_arg(a) for a in stmt.get("args", []))
+            cur = backing.execute(stmt["sql"], params)
+            backing.commit()
+            cols = [{"name": d[0]} for d in (cur.description or [])]
+            rows = [[_encode_cell(v) for v in r] for r in cur.fetchall()]
+            results.append(
+                {
+                    "type": "ok",
+                    "response": {
+                        "type": "execute",
+                        "result": {
+                            "cols": cols,
+                            "rows": rows,
+                            "last_insert_rowid": str(cur.lastrowid) if cur.lastrowid is not None else None,
+                        },
+                    },
+                }
+            )
+        return httpx.Response(200, json={"results": results})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    db = Database(
+        turso_url="libsql://logpulse-demo.turso.io",
+        turso_token="test-token",
+        turso_client=mock_client,
+    )
+    assert db.status()["backend"] == "turso_libsql"
+    assert db.status()["persistent"] is True
+
+    inc, created = db.upsert_incident(
+        service="api-gateway",
+        severity="HIGH",
+        level="ERROR",
+        raw_sample="HTTP 502 upstream closed",
+        normalized_template="HTTP <NUM> upstream closed",
+        template_hash="turso123",
+        z_score=3.1,
+        error_count=4,
+        baseline_mean=0.5,
+        top_runbook_id="rb-nginx-502",
+        top_similarity=0.82,
+        suggested_fixes=[{"id": "rb-nginx-502", "cosine_similarity": 0.82}],
+        entities={"ips": ["10.0.0.8"]},
+        cooldown_seconds=30,
+    )
+    assert created is True
+    assert inc["id"] == 1
+    assert db.list_incidents()[0]["service"] == "api-gateway"
+
+    db.save_metric_bucket(
+        {
+            "bucket_ts": "2026-12-15T12:00:00Z",
+            "total_logs": 10,
+            "error_logs": 4,
+            "warn_logs": 1,
+            "z_score": 3.1,
+            "baseline_mean": 0.5,
+            "is_anomaly": True,
+        }
+    )
+    assert len(db.get_recent_metrics()) == 1
+
+    msg = db.add_chat_message(inc["id"], "user", "Why 502?")
+    assert msg["content"] == "Why 502?"
+    assert len(db.get_chat_messages(inc["id"])) == 1
+
+    updated = db.update_incident_status(inc["id"], "RESOLVED", "Restarted worker", 1)
+    assert updated is not None and updated["status"] == "RESOLVED"
+    assert db.get_stats()["resolved_incidents"] == 1
+
+    db.clear_demo_data()
+    assert db.get_stats()["total_incidents"] == 0
+    backing.close()

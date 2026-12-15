@@ -1,14 +1,15 @@
+"""Regex log parsing, diagnostic entity extraction, and token normalization."""
+
 from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 
-# Primary structured log format:
-# 2026-12-14T15:35:01.123Z [ERROR] [db-service] Message...
+# Primary structured format: 2026-12-14T15:35:01.123Z [ERROR] [db-service] Message...
 STRUCTURED_LOG_RE = re.compile(
     r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+"
     r"\[(?P<level>[A-Z]+)\]\s+"
@@ -16,20 +17,18 @@ STRUCTURED_LOG_RE = re.compile(
     r"(?P<message>.+)$"
 )
 
-# Secondary format (e.g. "ERROR db-service: message" or "2026-12-14 15:35:01 ERROR message")
+# Fallback severity extraction for unstructured logs (syslog, plain tracebacks, etc.)
 FALLBACK_LEVEL_RE = re.compile(
     r"\b(?P<level>CRITICAL|FATAL|ERROR|ERR|WARN|WARNING|INFO|DEBUG)\b",
     re.IGNORECASE,
 )
 
-# Normalization regexes applied in specific order to preserve semantic structure
+# Applied in specificity order so UUIDs/IPs/KV tokens are masked before generic numbers.
 UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
 )
-ISO_TS_RE = re.compile(
-    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b"
-)
+ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b")
 IP_PORT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
 HEX_RE = re.compile(r"\b0x[0-9a-f]+\b|\b[0-9a-f]{16,}\b", re.IGNORECASE)
 WIN_PATH_RE = re.compile(r"[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]*")
@@ -49,6 +48,8 @@ LEVEL_ALIASES = {
 
 @dataclass
 class ParsedLog:
+    """Structured representation of a parsed and normalized server log line."""
+
     timestamp: str
     level: str
     service: str
@@ -63,7 +64,7 @@ class ParsedLog:
 
 
 def extract_entities(message: str) -> dict[str, list[str]]:
-    """Extract key diagnostic entities from a raw log message."""
+    """Extract unique IP endpoints, UUIDs, and filesystem paths from a log message."""
     ips = IP_PORT_RE.findall(message)
     uuids = UUID_RE.findall(message)
     paths = WIN_PATH_RE.findall(message) + UNIX_PATH_RE.findall(message)
@@ -75,7 +76,7 @@ def extract_entities(message: str) -> dict[str, list[str]]:
 
 
 def normalize_message(message: str) -> str:
-    """Replace variable tokens with typed placeholders for accurate semantic embedding."""
+    """Replace dynamic tokens with typed placeholders for consistent semantic matching."""
     text = UUID_RE.sub("<UUID>", message)
     text = ISO_TS_RE.sub("<TS>", text)
     text = IP_PORT_RE.sub("<IP>", text)
@@ -110,6 +111,7 @@ def parse_log_line(raw_line: str) -> ParsedLog | None:
 
     normalized = normalize_message(message)
     template_key = f"{service}:{normalized}"
+    # Non-cryptographic deterministic identifier used for incident grouping.
     template_hash = hashlib.sha1(template_key.encode("utf-8")).hexdigest()[:12]
 
     return ParsedLog(

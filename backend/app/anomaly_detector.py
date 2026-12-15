@@ -1,9 +1,11 @@
+"""Sliding-window Z-Score anomaly detector for real-time server error spikes."""
+
 from __future__ import annotations
 
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +14,8 @@ from .config import DetectorSettings
 
 @dataclass
 class MetricBucket:
+    """Aggregated log and Z-Score telemetry for a single time window."""
+
     bucket_id: int
     bucket_ts: str
     total_logs: int = 0
@@ -27,7 +31,7 @@ class MetricBucket:
 
 
 class ZScoreAnomalyDetector:
-    """Sliding-window Z-Score detector for real-time server error spikes."""
+    """Detects sudden bursts in ERROR/CRITICAL log counts against a rolling baseline."""
 
     def __init__(self, settings: DetectorSettings | None = None) -> None:
         self.settings = settings or DetectorSettings()
@@ -36,6 +40,7 @@ class ZScoreAnomalyDetector:
         self.last_alert_by_template: dict[str, float] = {}
 
     def update_settings(self, new_settings: DetectorSettings) -> None:
+        """Apply updated Z-Score thresholds and resize rolling history buffer."""
         self.settings = new_settings
         new_max = max(60, new_settings.window_size * 4)
         self.history = deque(self.history, maxlen=new_max)
@@ -48,10 +53,10 @@ class ZScoreAnomalyDetector:
         return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _compute_z_score(self, current_errors: int) -> tuple[float, float, float]:
-        """Compute Z-Score against prior completed buckets with zero-variance safeguard."""
+        """Compute Z-Score against prior completed buckets with a zero-variance floor."""
         baseline_buckets = list(self.history)[-self.settings.window_size :]
         if len(baseline_buckets) < 3:
-            # Cold-start baseline: compare against gentle prior so initial bursts still register
+            # Cold-start prior avoids division-by-zero before enough baseline buckets exist.
             mean = 0.5
             std = 1.0
             z = (current_errors - mean) / std
@@ -62,7 +67,7 @@ class ZScoreAnomalyDetector:
         variance = sum((v - mean) ** 2 for v in values) / len(values)
         std = math.sqrt(variance)
 
-        # Floor std at 0.5 so quiet periods don't divide by zero on small fluctuations
+        # Floor std at 0.5 so quiet periods do not amplify small error fluctuations.
         effective_std = max(std, 0.5)
         z = (current_errors - mean) / effective_std
         return round(z, 3), round(mean, 3), round(std, 3)
@@ -73,7 +78,7 @@ class ZScoreAnomalyDetector:
         template_hash: str,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Ingest one log event, roll buckets if needed, and evaluate Z-Score spike."""
+        """Ingest a parsed log event, advance time buckets, and evaluate Z-Score spike."""
         now = now_ts if now_ts is not None else time.time()
         bucket_id = self._bucket_id_for(now)
         completed_bucket: MetricBucket | None = None
@@ -84,7 +89,7 @@ class ZScoreAnomalyDetector:
                 bucket_ts=self._bucket_ts_for(bucket_id),
             )
         elif bucket_id > self.current_bucket.bucket_id:
-            # Finalize previous bucket and backfill any quiet gaps up to 6 buckets
+            # Finalize previous bucket and backfill quiet gaps up to window_size.
             self.history.append(self.current_bucket)
             completed_bucket = self.current_bucket
 
@@ -123,20 +128,15 @@ class ZScoreAnomalyDetector:
 
         if spike_detected:
             self.current_bucket.is_anomaly = True
-
-        should_create_or_update_incident = False
-        if spike_detected:
             last_alert = self.last_alert_by_template.get(template_hash, 0.0)
-            if (now - last_alert) >= 0:
-                should_create_or_update_incident = True
-                if (now - last_alert) >= self.settings.cooldown_seconds:
-                    self.last_alert_by_template[template_hash] = now
+            if (now - last_alert) >= self.settings.cooldown_seconds:
+                self.last_alert_by_template[template_hash] = now
 
         return {
             "bucket": self.current_bucket.to_dict(),
             "completed_bucket": completed_bucket.to_dict() if completed_bucket else None,
             "is_anomaly": spike_detected,
-            "should_record_incident": should_create_or_update_incident,
+            "should_record_incident": spike_detected,
             "z_score": z_score,
             "baseline_mean": mean,
             "error_count": self.current_bucket.error_logs,
