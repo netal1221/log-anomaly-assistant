@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from pathlib import Path
@@ -99,12 +100,29 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Restrict browser access to the deployed frontend and local development origins.
+# Add any verified custom frontend domain through CORS_ALLOWED_ORIGINS (comma-separated).
+_default_origins = (
+    ["https://logpulse-ai-one.vercel.app"]
+    if IS_VERCEL
+    else [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://logpulse-ai-one.vercel.app",
+    ]
+)
+_allowed_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", ",".join(_default_origins)).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -291,6 +309,12 @@ def search_runbooks(req: SemanticSearchRequest) -> dict[str, Any]:
 
 @app.post("/api/demo/reset")
 def reset_demo() -> dict[str, Any]:
+    # Clearing persistent incident history must never be exposed on the public deployment.
+    if IS_VERCEL:
+        raise HTTPException(
+            status_code=404,
+            detail="Demo reset is disabled on the public deployment.",
+        )
     container.db.clear_demo_data()
     container.engine.recent_logs.clear()
     container.detector = ZScoreAnomalyDetector(container.detector.settings)
