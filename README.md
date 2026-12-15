@@ -82,6 +82,8 @@ The frontend uses **React 18, TypeScript, Vite, Tailwind CSS, and Lucide icons**
 | `PATCH /api/incidents/{id}` | Update incident status and feedback |
 | `POST /api/incidents/{id}/chat` | Ask the incident assistant |
 | `GET /api/runbooks` | List runbooks |
+| `POST /api/runbooks` | Add a custom runbook (demo endpoint) |
+| `POST /api/demo/reset` | Reset demo state (disabled on public Vercel deployment) |
 | `POST /api/runbooks/search` | Search the knowledge base |
 | `GET /api/settings` / `PUT /api/settings` | Read/update detector settings |
 | `/ws/stream` | Real-time log, metric, and incident events |
