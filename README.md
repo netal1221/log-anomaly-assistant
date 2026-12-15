@@ -68,7 +68,7 @@ The frontend uses **React 18, TypeScript, Vite, Tailwind CSS, and Lucide icons**
 - **Optional local ML mode:** Sentence-Transformers + ChromaDB; these heavier packages are kept out of the default Vercel requirements.
 - **Hosting:** Vercel Services, with the Vite frontend and FastAPI backend routed through `vercel.json`.
 
-Vercel serverless instances have limits: temporary files and in-memory detector state are not shared durable storage. Incidents, metric buckets, and incident chat messages are persisted in Turso; log files and custom JSON runbook files use the instance's temporary `/tmp` storage.
+**Security note:** Browser CORS is restricted to the production frontend and configured development origins. The destructive demo-reset endpoint is disabled on the public Vercel deployment. CORS is not authentication; public mutation and ingestion endpoints should be protected with authentication and rate limiting before handling untrusted or production traffic.\n\nVercel serverless instances have limits: temporary files and in-memory detector state are not shared durable storage. Incidents, metric buckets, and incident chat messages are persisted in Turso; log files and custom JSON runbook files use the instance's temporary `/tmp` storage.
 
 ## Main API Routes
 
@@ -77,7 +77,7 @@ Vercel serverless instances have limits: temporary files and in-memory detector 
 | `GET /api/health` | Backend, database, knowledge-base, and simulator health |
 | `GET /api/dashboard` | Dashboard snapshot |
 | `POST /api/logs/ingest` | Ingest custom log lines |
-| `POST /api/simulator/burst` | Trigger a test log burst |
+| `POST /api/simulator/config` | Configure simulator state, scenario, and event rate |\n| `POST /api/simulator/burst` | Trigger a test log burst |
 | `GET /api/incidents` | List incidents |
 | `PATCH /api/incidents/{id}` | Update incident status and feedback |
 | `POST /api/incidents/{id}/chat` | Ask the incident assistant |
@@ -108,7 +108,7 @@ Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` for Turso, or leave them unset t
 
 ## Development Note
 
-Antigravity was used for limited assistance with selected coding and debugging tasks during development.
+Antigravity was used as a supporting development tool for limited coding assistance, debugging, and selected implementation guidance. Core project decisions, integration, configuration, and verification remain the responsibility of the project developer.
 
 ## Verification
 
