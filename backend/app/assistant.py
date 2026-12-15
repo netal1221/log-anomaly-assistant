@@ -1,4 +1,4 @@
-"""Troubleshooting assistant combining ChromaDB RAG matches, Regex entities, and optional LLM."""
+"""Troubleshooting assistant combining runbook retrieval matches, Regex entities, and optional LLM."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .vector_store import VectorKnowledgeBase
 
 
 class IncidentAssistant:
-    """AI troubleshooting assistant combining ChromaDB RAG, Regex context, and optional LLM."""
+    """AI troubleshooting assistant combining runbook retrieval, Regex context, and optional LLM."""
 
     def __init__(self, kb: VectorKnowledgeBase) -> None:
         self.kb = kb
@@ -37,7 +37,7 @@ class IncidentAssistant:
         if not top:
             return (
                 f"{header}\n\n"
-                "No close runbook match was found in ChromaDB yet. "
+                "No close runbook match was found in the runbook knowledge base yet. "
                 f"Normalized pattern: `{incident['normalized_template']}`.\n"
                 "Recommended next step: inspect service logs around the spike timestamp and "
                 "save a new runbook once you identify the root cause."
@@ -125,7 +125,7 @@ class IncidentAssistant:
                     "role": "system",
                     "content": (
                         "You are an expert SRE/AIOps assistant. Use the provided Z-score anomaly "
-                        "telemetry and ChromaDB cosine-matched runbooks to give concise, actionable diagnosis."
+                        "telemetry and cosine-matched runbooks to give concise, actionable diagnosis."
                     ),
                 },
                 {
@@ -160,5 +160,5 @@ class IncidentAssistant:
         return {
             "reply": reply,
             "matches": matches,
-            "mode": "openai_rag" if llm_reply else "local_chromadb_rag",
+            "mode": "openai_rag" if llm_reply else "local_tfidf_rag",
         }
