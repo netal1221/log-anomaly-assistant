@@ -1,6 +1,6 @@
 # LogPulse AI — Automated Server Log Anomaly Detection & AI Assistant
 
-LogPulse AI is a full-stack observability and AIOps troubleshooting platform. It ingests and tails server logs in real time, normalizes variable log tokens via Regex, detects statistical error-rate spikes using a sliding-window Z-Score detector, persists incidents and telemetry in SQLite (or Turso libSQL for serverless), and recommends root causes and remediation commands using **TF-IDF Cosine Similarity** (with optional **Sentence-Transformers + ChromaDB** for local heavy-ML environments).
+LogPulse AI is a full-stack observability and AIOps troubleshooting platform. It ingests and tails server logs in real time, normalizes variable log tokens via Regex, detects statistical error-rate spikes using a sliding-window Z-Score detector, persists incidents, metrics, and incident chat history in **Turso libSQL on the Vercel production deployment** (with local SQLite for development), and recommends root causes and remediation steps using **TF-IDF + Cosine Similarity** by default. An optional local heavy-ML mode uses **Sentence-Transformers + ChromaDB**.
 
 ---
 
@@ -9,9 +9,9 @@ LogPulse AI is a full-stack observability and AIOps troubleshooting platform. It
 - **Real-Time Log Ingestion & Streaming:** Continuously tails `app.log`, accepts custom log batches via REST (`POST /api/logs/ingest`), and streams parsed events, rolling metrics, and incident alerts over WebSockets (`/ws/stream`).
 - **Regex Parsing & Template Normalization:** Extracts timestamps, severity levels, service names, IP endpoints, UUIDs, and filesystem paths while masking dynamic tokens (`<IP>`, `<UUID>`, `<NUM>`, `<HEX>`, `<PATH>`) before embedding.
 - **Sliding-Window Z-Score Anomaly Detection:** Computes rolling baseline mean and standard deviation over configurable time buckets with a zero-variance floor (`max(std, 0.5)`), minimum error threshold, and template-hash cooldown grouping to prevent alert storms.
-- **Semantic / Similarity Runbook Retrieval (RAG):** Indexes operational runbooks using a lightweight zero-dependency **TF-IDF + Cosine Similarity** retriever (`tfidf-cosine-v1`) so serverless deployments stay well under Vercel's 500 MB limit, with optional local upgrade to **Sentence-Transformers (`all-MiniLM-L6-v2`) + ChromaDB** via `ENABLE_HEAVY_ML=true`.
-- **Interactive AI Incident Assistant:** Answers follow-up questions per incident using ChromaDB cosine matches, Regex-extracted entities, and Z-Score telemetry (with optional OpenAI LLM synthesis when `OPENAI_API_KEY` is configured).
-- **Human-in-the-Loop Feedback:** Supports `OPEN` / `INVESTIGATING` / `RESOLVED` workflows, helpfulness ratings, and saving resolved incident notes back into ChromaDB as new runbooks.
+- **Semantic / Similarity Runbook Retrieval (RAG):** Indexes operational runbooks using the lightweight, zero-dependency **TF-IDF + Cosine Similarity** retriever (`tfidf-cosine-v1`) in production and by default locally. Optional local heavy-ML mode uses **Sentence-Transformers (`all-MiniLM-L6-v2`) + ChromaDB** via `ENABLE_HEAVY_ML=true`.
+- **Interactive AI Incident Assistant:** Answers follow-up questions per incident using the configured runbook retriever (TF-IDF cosine in production; optional ChromaDB locally), Regex-extracted entities, and Z-Score telemetry. Optional OpenAI response synthesis is available when `OPENAI_API_KEY` is configured.
+- **Human-in-the-Loop Feedback:** Supports `OPEN` / `INVESTIGATING` / `RESOLVED` workflows, helpfulness ratings, and saving resolved incident notes into the configured runbook knowledge base.
 - **Observability Dashboard & Chaos Simulator:** Built-in scenario simulator (`normal`, `db_pool_spike`, `oom_crash`, `nginx_502`, `auth_bruteforce`, `disk_full`), live dual-axis SVG chart, filterable log terminal, Cosine Similarity test lab, and live detector parameter tuning.
 
 ---
@@ -29,7 +29,7 @@ LogPulse AI is a full-stack observability and AIOps troubleshooting platform. It
             │                         │
             │ (Metrics & Spikes)      │ (Z >= threshold & errors >= min)
             ▼                         ▼
-     database.py (SQLite)     vector_store.py (ChromaDB + all-MiniLM-L6-v2)
+ database.py (Turso libSQL on Vercel; SQLite locally)   vector_store.py (TF-IDF cosine by default; optional ChromaDB)
             │                         │
             └───────────┬─────────────┘
                         ▼
@@ -47,7 +47,7 @@ LogPulse AI is a full-stack observability and AIOps troubleshooting platform. It
 | :--- | :--- |
 | **Backend API** | Python 3.11+, FastAPI, Uvicorn, Pydantic v2, WebSockets |
 | **Detection & Parsing** | Compiled Python Regex, Sliding-Window Z-Score (`math`, `collections.deque`) |
-| **AI & Vector Search** | Zero-dependency TF-IDF + Cosine Similarity (default); optional `sentence-transformers` + `chromadb` (`requirements-ml.txt`), optional OpenAI Chat Completions API |
+| **AI & Vector Search** | TF-IDF + Cosine Similarity (`tfidf-cosine-v1`) by default; optional local `sentence-transformers` + `chromadb` (`requirements-ml.txt`); optional OpenAI Chat Completions API |
 | **Persistence** | Local SQLite3 (development) or Turso libSQL over HTTPS (`/v2/pipeline`) for serverless |
 | **Frontend** | React 18, TypeScript, Vite 6, Tailwind CSS v4, Lucide Icons |
 | **Testing** | `pytest`, FastAPI `TestClient` (`httpx`) |
@@ -69,10 +69,10 @@ log-anomaly-assistant/
 │   │   ├── config.py               # Paths (backend/data locally, /tmp/logpulse_data on Vercel) & DetectorSettings
 │   │   ├── log_parser.py           # Regex parsing, entity extraction, template normalization
 │   │   ├── anomaly_detector.py     # MetricBucket & ZScoreAnomalyDetector
-│   │   ├── database.py             # Thread-safe SQLite schema & CRUD
+│   │   ├── database.py             # Persistence adapter: local SQLite or Turso libSQL over HTTPS
 │   │   ├── knowledge_seed.py       # 12 pre-seeded infrastructure & application runbooks
-│   │   ├── vector_store.py         # ChromaDB + SentenceTransformer cosine retriever
-│   │   ├── assistant.py            # Local ChromaDB RAG + optional OpenAI assistant
+│   │   ├── vector_store.py         # TF-IDF cosine retriever; optional ChromaDB + SentenceTransformer
+│   │   ├── assistant.py            # Runbook-grounded incident assistant + optional OpenAI synthesis
 │   │   ├── log_stream.py           # File tailer, traffic/chaos simulator & WS broadcaster
 │   │   └── main.py                 # FastAPI app, lifespan, REST routes, /ws/stream & static fallback
 │   └── tests/
@@ -113,9 +113,9 @@ Interactive OpenAPI documentation is available at `/docs` when running the backe
 - `POST /api/incidents/{incident_id}/chat` — Body: `{"question": "..."}`. Runs RAG retrieval + diagnostic reply and persists both turns.
 
 ### Runbooks & Detector Tuning
-- `GET /api/runbooks` — List all ChromaDB runbooks.
-- `POST /api/runbooks` — Normalize and index a custom runbook in ChromaDB.
-- `POST /api/runbooks/search` — Body: `{"query": "...", "top_k": 5}`. Returns Regex-normalized query and cosine-ranked runbooks.
+- `GET /api/runbooks` — List runbooks in the configured knowledge base.
+- `POST /api/runbooks` — Normalize and index a custom runbook in the configured knowledge base.
+- `POST /api/runbooks/search` — Body: `{"query": "...", "top_k": 5}`. Returns a Regex-normalized query and cosine-ranked runbooks.
 - `GET /api/settings` / `PUT /api/settings` — Read or update `bucket_seconds`, `window_size`, `z_threshold`, `min_errors_for_alert`, and `cooldown_seconds`.
 
 ---
@@ -194,6 +194,6 @@ Because LogPulse AI runs a continuous background file tailer, in-memory Z-Score 
 
 ### Vercel Services Configuration (`vercel.json`)
 A root `vercel.json` is included for Vercel Services (`frontend` on Vite + `backend` on FastAPI `app.main:app` with `/api/*` and `/ws/*` rewrites). Heavy ML libraries (`torch`, `chromadb`, `sentence-transformers`) are excluded from `backend/requirements.txt` so the deployment bundle stays well within Vercel's **500 MB** Python function limit. Remaining **Vercel Hobby** constraints:
-1. **Ephemeral `/tmp` Storage for Runbooks & Log File:** When `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` are configured, incidents, metrics, and chat history persist in Turso across Vercel cold starts. Custom UI-added runbooks (`runbooks.json`) and `app.log` still reside in `/tmp/logpulse_data` on Vercel (the 12 seed runbooks re-index automatically on cold start).
+1. **Ephemeral `/tmp` Storage for Runbooks & Log File:** When `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` are configured, incidents, metric buckets, and incident chat history persist in Turso across Vercel cold starts. Custom UI-added runbooks (`runbooks.json`) and `app.log` still reside in `/tmp/logpulse_data` on Vercel (the 12 seed runbooks re-index automatically on cold start).
 2. **Serverless Execution & WebSockets:** Background simulator/tailer loops suspend when idle, and Vercel Hobby closes WebSockets at the 300-second max duration (handled on the client via auto-reconnect and fallback `/api/dashboard` polling).
 3. **Stateless In-Memory Detector Windows:** `ZScoreAnomalyDetector` rolling buckets and `recent_logs` are in-memory per serverless instance; on-demand `POST /api/simulator/burst` and `POST /api/logs/ingest` process inline and persist incidents to Turso.
