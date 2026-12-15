@@ -1,5 +1,1 @@
-*.ts linguist-generated=true
-*.tsx linguist-generated=true
-*.html linguist-generated=true
-*.css linguist-generated=true
-frontend/** linguist-generated=true
+frontend/** linguist-detectable=false
